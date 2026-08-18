@@ -1,0 +1,704 @@
+esphome:
+  name: esphome-web-4c67cc
+  friendly_name: Air Purifier
+  on_boot:
+    priority: 600
+    then:
+      - lambda: |-
+          if (id(control_mode) == 0) {
+            id(control_mode_select).publish_state("Manual");
+          } else if (id(control_mode) == 1) {
+            id(control_mode_select).publish_state("Auto");
+          } else {
+            id(control_mode_select).publish_state("HA");
+          }
+      - delay: 10s
+      - lambda: |-
+          id(boot_grace_period) = false;
+          ESP_LOGI("boot", "Grace period ended");
+      # Force a single reading by waiting for sensor to stabilize
+      - delay: 3s
+      - lambda: |-
+          // The PMSX003 is already transmitting data continuously
+          // Wait for the next update cycle to populate sensor values
+          ESP_LOGI("boot", "Waiting for initial PM sensor data...");
+      - wait_until:
+          condition:
+            lambda: 'return id(pm25).has_state();'
+          timeout: 65s
+      - lambda: |-
+          ESP_LOGI("boot", "Initial PM reading obtained");
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+api:
+
+ota:
+  platform: esphome
+
+captive_portal:
+web_server:
+safe_mode:
+
+wifi:
+  ssid: "YourWIFI"
+  password: "YourWifiPASS"
+  ap:
+    ssid: "esphome-web-4c67cc-fallback"
+    password: "SOMEKINDOFDEFAULTFALLBACKPASSWORD"
+
+globals:
+  - id: fan_speed_level
+    type: int
+    restore_value: yes
+    initial_value: "2"
+
+  - id: control_mode
+    type: int
+    restore_value: yes
+    initial_value: "1"
+
+  - id: internal_fan_change
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+  - id: boot_grace_period
+    type: bool
+    restore_value: no
+    initial_value: "true"
+
+  - id: popup_until_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+
+  - id: popup_text
+    type: std::string
+    restore_value: no
+    initial_value: "\"\""
+
+uart:
+  id: uart_bus
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 9600
+  rx_buffer_size: 1024
+
+i2c:
+  id: bus_a
+  sda: GPIO23
+  scl: GPIO21
+  scan: true
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO19
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    id: wifi_rssi
+    update_interval: 60s  # Keep at 60s - WiFi signal doesn't need rapid updates
+
+  - platform: pmsx003
+    type: PMSX003
+    uart_id: uart_bus
+    id: pm_sensor
+    update_interval: 45s  # Reduced from 60s - hardware can do 1s but 10s is stable
+    pm_1_0:
+      name: "PM1.0"
+      id: pm10
+    pm_2_5:
+      name: "PM2.5"
+      id: pm25
+    pm_10_0:
+      name: "PM10.0"
+      id: pm100
+
+  - platform: bme680
+    address: 0x76
+    update_interval: 5s  # Reduced from 30s - BME680 measurement cycle ~1s
+    temperature:
+      name: "Temperature"
+      id: temp
+      filters:
+        - lambda: return x * 9.0 / 5.0 + 32.0;
+      unit_of_measurement: "F"
+    pressure:
+      name: "Pressure"
+      id: press
+    humidity:
+      name: "Humidity"
+      id: humid
+    gas_resistance:
+      name: "Air Gas"
+      id: gas_res
+
+  - platform: template
+    name: "VOC Index"
+    id: voc_index
+    unit_of_measurement: "index"
+    icon: "mdi:air-filter"
+    update_interval: 5s  # Reduced from 30s - matches BME680
+    accuracy_decimals: 0
+    lambda: |-
+      if (!id(gas_res).has_state()) return NAN;
+      float r = id(gas_res).state;
+      if (r <= 0) return NAN;
+      float idx = (500000.0f - r) / 4500.0f;
+      if (idx < 0) idx = 0;
+      if (idx > 500) idx = 500;
+      return idx;
+
+  - platform: pulse_counter
+    pin:
+      number: GPIO33
+      mode:
+        input: true
+        pullup: true
+    name: "Fan RPM"
+    id: fan_rpm
+    unit_of_measurement: "RPM"
+    filters:
+      - multiply: 0.5
+      - clamp:
+          min_value: 0
+          max_value: 3000
+      - sliding_window_moving_average:
+          window_size: 3
+          send_every: 1
+    count_mode:
+      rising_edge: INCREMENT
+      falling_edge: DISABLE
+    update_interval: 5s  # Reduced from 10s - real-time RPM feedback
+    internal_filter: 13us
+
+text_sensor:
+  - platform: template
+    name: "Air Quality"
+    id: air_quality
+    icon: "mdi:weather-hazy"
+    update_interval: 10s  # Reduced from 30s - matches PM sensor
+    lambda: |-
+      float pm = id(pm25).has_state() ? id(pm25).state : NAN;
+      float voc = id(voc_index).has_state() ? id(voc_index).state : NAN;
+
+      if (isnan(pm) && isnan(voc)) return {"--"};
+
+      int pm_score = 0;
+      if (!isnan(pm)) {
+        if (pm < 5) pm_score = 0;
+        else if (pm <= 12) pm_score = 1;
+        else if (pm <= 35) pm_score = 2;
+        else if (pm <= 55) pm_score = 3;
+        else pm_score = 4;
+      }
+
+      int voc_score = 0;
+      if (!isnan(voc)) {
+        if (voc < 50) voc_score = 0;
+        else if (voc < 100) voc_score = 1;
+        else if (voc < 150) voc_score = 2;
+        else if (voc < 200) voc_score = 3;
+        else voc_score = 4;
+      }
+
+      int score = pm_score > voc_score ? pm_score : voc_score;
+
+      switch (score) {
+        case 0: return {"REALLY GOOD"};
+        case 1: return {"GOOD"};
+        case 2: return {"OK"};
+        case 3: return {"BAD"};
+        default: return {"REAL BAD"};
+      }
+
+  - platform: template
+    name: "Last Action"
+    id: last_action
+    update_interval: never
+
+output:
+  - platform: ledc
+    id: fan_pwm
+    pin: GPIO14
+    frequency: 25000 Hz
+    inverted: false
+
+script:
+  - id: show_popup
+    mode: restart
+    parameters:
+      msg: string
+    then:
+      - lambda: |-
+          id(popup_text) = msg;
+          id(popup_until_ms) = millis() + 3000;
+          id(last_action).publish_state(msg);
+          ESP_LOGI("ui", "POPUP: %s", msg.c_str());
+
+  - id: apply_fan_level
+    mode: queued
+    then:
+      - lambda: |-
+          int speeds[] = {0, 25, 50, 75, 100};
+          int lvl = id(fan_speed_level);
+          if (lvl < 0) lvl = 0;
+          if (lvl > 4) lvl = 4;
+
+          int pct = speeds[lvl];
+
+          id(internal_fan_change) = true;
+
+          if (pct == 0) {
+            auto call = id(purifier_fan).turn_off();
+            call.perform();
+          } else {
+            auto call = id(purifier_fan).turn_on();
+            call.set_speed(pct);
+            call.perform();
+          }
+
+          id(internal_fan_change) = false;
+
+  - id: sync_fan_level_from_speed
+    mode: queued
+    then:
+      - lambda: |-
+          int speed_pct = (int)id(purifier_fan).speed;
+
+          if (speed_pct <= 0) id(fan_speed_level) = 0;
+          else if (speed_pct <= 25) id(fan_speed_level) = 1;
+          else if (speed_pct <= 50) id(fan_speed_level) = 2;
+          else if (speed_pct <= 75) id(fan_speed_level) = 3;
+          else id(fan_speed_level) = 4;
+
+          ESP_LOGI("sync", "Synced fan_speed_level to %d (from %d%%)", id(fan_speed_level), speed_pct);
+
+fan:
+  - platform: speed
+    id: purifier_fan
+    name: "Air Purifier Fans"
+    output: fan_pwm
+    speed_count: 100
+
+    on_turn_on:
+      - if:
+          condition:
+            lambda: 'return !id(internal_fan_change) && !id(boot_grace_period);'
+          then:
+            - lambda: |-
+                if (id(control_mode) != 2) {
+                  id(control_mode) = 2;
+                  id(control_mode_select).publish_state("HA");
+                }
+                ESP_LOGI("mode", "HA: fan ON");
+            - script.execute:
+                id: show_popup
+                msg: "HA: ON"
+            - script.execute: sync_fan_level_from_speed
+
+    on_speed_set:
+      - if:
+          condition:
+            lambda: 'return !id(internal_fan_change) && !id(boot_grace_period);'
+          then:
+            - lambda: |-
+                if (id(control_mode) != 2) {
+                  id(control_mode) = 2;
+                  id(control_mode_select).publish_state("HA");
+                }
+                ESP_LOGI("mode", "HA: speed set");
+            - lambda: |-
+                int speed_pct = (int)id(purifier_fan).speed;
+                char buf[32];
+                snprintf(buf, sizeof(buf), "HA: %d%%", speed_pct);
+                id(popup_text) = std::string(buf);
+                id(popup_until_ms) = millis() + 3000;
+                id(last_action).publish_state(std::string(buf));
+            - script.execute: sync_fan_level_from_speed
+
+    on_turn_off:
+      - if:
+          condition:
+            lambda: 'return !id(internal_fan_change) && !id(boot_grace_period);'
+          then:
+            - lambda: |-
+                if (id(control_mode) != 2) {
+                  id(control_mode) = 2;
+                  id(control_mode_select).publish_state("HA");
+                }
+                id(fan_speed_level) = 0;
+                ESP_LOGI("mode", "HA: fan OFF");
+            - script.execute:
+                id: show_popup
+                msg: "HA: OFF"
+
+select:
+  - platform: template
+    name: "Air Purifier Mode"
+    id: control_mode_select
+    optimistic: true
+    restore_value: false
+    initial_option: "Auto"
+    options:
+      - "Manual"
+      - "Auto"
+      - "HA"
+    on_value:
+      then:
+        - lambda: |-
+            if (x == "Manual") id(control_mode) = 0;
+            else if (x == "Auto") id(control_mode) = 1;
+            else if (x == "HA") id(control_mode) = 2;
+        - script.execute:
+            id: show_popup
+            msg: !lambda 'return x.c_str();'
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO4
+      mode: INPUT_PULLUP
+      inverted: true
+    name: "Mode Button"
+    on_click:
+      - min_length: 50ms
+        max_length: 900ms
+        then:
+          - lambda: |-
+              if (id(control_mode) != 0) {
+                id(control_mode) = 0;
+                id(control_mode_select).publish_state("Manual");
+                ESP_LOGI("mode", "Manual mode");
+              }
+              id(fan_speed_level) = (id(fan_speed_level) + 1) % 5;
+          - script.execute: apply_fan_level
+          - lambda: |-
+              int speeds[] = {0,25,50,75,100};
+              char buf[32];
+              snprintf(buf, sizeof(buf), "Manual: %d%%", speeds[id(fan_speed_level)]);
+              id(popup_text) = std::string(buf);
+              id(popup_until_ms) = millis() + 3000;
+              id(last_action).publish_state(std::string(buf));
+              ESP_LOGI("mode", "%s", buf);
+
+      - min_length: 1000ms
+        max_length: 5000ms
+        then:
+          - lambda: |-
+              id(control_mode) = (id(control_mode) + 1) % 3;
+              const char* mode_str = "Manual";
+              if (id(control_mode) == 0) {
+                id(control_mode_select).publish_state("Manual");
+                mode_str = "Manual";
+              } else if (id(control_mode) == 1) {
+                id(control_mode_select).publish_state("Auto");
+                mode_str = "Auto";
+              } else {
+                id(control_mode_select).publish_state("HA");
+                mode_str = "HA";
+              }
+              id(popup_text) = std::string(mode_str);
+              id(popup_until_ms) = millis() + 3000;
+              id(last_action).publish_state(std::string(mode_str));
+              ESP_LOGI("mode", "%s", mode_str);
+
+interval:
+  - interval: 10s  # Reduced from 30s - faster Auto mode response
+    then:
+      - lambda: |-
+          if (id(control_mode) != 1) return;
+
+          float pmv = id(pm25).has_state() ? id(pm25).state : NAN;
+          float vocv = id(voc_index).has_state() ? id(voc_index).state : NAN;
+
+          int pm_lvl = 0;
+          if (!isnan(pmv)) {
+            int curr = id(fan_speed_level);
+            if (pmv < 4 || (pmv < 6 && curr == 0)) pm_lvl = 0;
+            else if (pmv < 11 || (pmv < 13 && curr == 1)) pm_lvl = 1;
+            else if (pmv < 34 || (pmv < 36 && curr == 2)) pm_lvl = 2;
+            else if (pmv < 54 || (pmv < 56 && curr == 3)) pm_lvl = 3;
+            else pm_lvl = 4;
+          }
+
+          int voc_lvl = 0;
+          if (!isnan(vocv)) {
+            int curr = id(fan_speed_level);
+            if (vocv < 45 || (vocv < 55 && curr == 0)) voc_lvl = 0;
+            else if (vocv < 95 || (vocv < 105 && curr == 1)) voc_lvl = 1;
+            else if (vocv < 145 || (vocv < 155 && curr == 2)) voc_lvl = 2;
+            else if (vocv < 195 || (vocv < 205 && curr == 3)) voc_lvl = 3;
+            else voc_lvl = 4;
+          }
+
+          int target = (pm_lvl > voc_lvl) ? pm_lvl : voc_lvl;
+          if (target == id(fan_speed_level)) return;
+
+          id(fan_speed_level) = target;
+
+          const char* reason = "unknown";
+          if (!isnan(pmv) && (pm_lvl >= voc_lvl)) reason = "PM";
+          else if (!isnan(vocv)) reason = "VOC";
+
+          int speeds[] = {0,25,50,75,100};
+          char buf[48];
+          snprintf(buf, sizeof(buf), "Auto: %d%% (%s)", speeds[target], reason);
+
+          id(popup_text) = std::string(buf);
+          id(popup_until_ms) = millis() + 3000;
+          id(last_action).publish_state(std::string(buf));
+          ESP_LOGI("mode", "%s", buf);
+      - script.execute: apply_fan_level
+
+color:
+  - id: col_black
+    red: 0%
+    green: 0%
+    blue: 0%
+  - id: col_white
+    red: 100%
+    green: 100%
+    blue: 100%
+  - id: col_green
+    red: 0%
+    green: 100%
+    blue: 0%
+  - id: col_yellow
+    red: 100%
+    green: 100%
+    blue: 0%
+  - id: col_orange
+    red: 100%
+    green: 50%
+    blue: 0%
+  - id: col_red
+    red: 100%
+    green: 0%
+    blue: 0%
+  - id: col_cyan
+    red: 0%
+    green: 100%
+    blue: 100%
+  - id: col_gray
+    red: 50%
+    green: 50%
+    blue: 50%
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_big
+    size: 22
+    glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~'
+  - file: "gfonts://Roboto"
+    id: font_data
+    size: 18
+    glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~'
+  - file: "gfonts://Roboto"
+    id: font_label
+    size: 16
+    glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~'
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 12
+    glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~'
+  - file: "gfonts://Roboto"
+    id: font_popup
+    size: 30
+    glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~'
+
+display:
+  - platform: st7789v
+    model: Custom
+    width: 240
+    height: 320
+    offset_width: 0
+    offset_height: 0
+    cs_pin: GPIO22
+    dc_pin: GPIO27
+    reset_pin: GPIO26
+    backlight_pin: GPIO25
+    update_interval: 1s  # Reduced from 2s - smoother display updates
+    data_rate: 20MHz
+    eightbitcolor: true
+    lambda: |-
+      auto sev_color_pm = [&](float v) -> Color {
+        if (isnan(v)) return id(col_gray);
+        if (v > 55) return id(col_red);
+        if (v > 35) return id(col_orange);
+        if (v > 12) return id(col_yellow);
+        return id(col_green);
+      };
+
+      auto sev_color_voc = [&](float v) -> Color {
+        if (isnan(v)) return id(col_gray);
+        if (v >= 200) return id(col_red);
+        if (v >= 150) return id(col_orange);
+        if (v >= 100) return id(col_yellow);
+        return id(col_green);
+      };
+
+      auto sev_color_gas = [&](float ohms) -> Color {
+        if (isnan(ohms) || ohms <= 0) return id(col_gray);
+        if (ohms < 10000) return id(col_red);
+        if (ohms < 20000) return id(col_orange);
+        if (ohms < 30000) return id(col_yellow);
+        return id(col_green);
+      };
+
+      auto sev_color_hum = [&](float h) -> Color {
+        if (isnan(h)) return id(col_gray);
+        if (h < 20 || h > 70) return id(col_red);
+        if (h < 30 || h > 60) return id(col_yellow);
+        return id(col_green);
+      };
+
+      auto sev_color_temp = [&](float f) -> Color {
+        if (isnan(f)) return id(col_gray);
+        if (f < 60 || f > 85) return id(col_red);
+        if (f < 68 || f > 78) return id(col_yellow);
+        return id(col_green);
+      };
+
+      auto draw_wifi_bars = [&](float rssi, int x_right, int y_top) {
+        int bars = 0;
+        if (isnan(rssi)) bars = 0;
+        else if (rssi >= -60) bars = 4;
+        else if (rssi >= -70) bars = 3;
+        else if (rssi >= -80) bars = 2;
+        else bars = 1;
+
+        Color c = id(col_gray);
+        if (!isnan(rssi)) {
+          if (rssi >= -60) c = id(col_green);
+          else if (rssi >= -70) c = id(col_yellow);
+          else if (rssi >= -80) c = id(col_orange);
+          else c = id(col_red);
+        }
+
+        int w = 4;
+        int gap = 2;
+        int base_h = 4;
+        int step = 4;
+        int total_w = 4*w + 3*gap;
+
+        int x0 = x_right - total_w;
+        int y0 = y_top;
+
+        for (int i = 0; i < 4; i++) {
+          int h = base_h + i*step;
+          int x = x0 + i*(w+gap);
+          int y = y0 + (16 - h);
+          Color bc = (i < bars) ? c : id(col_gray);
+          it.filled_rectangle(x, y, w, h, bc);
+        }
+      };
+
+      float pm1  = id(pm10).has_state() ? id(pm10).state : NAN;
+      float pm25v = id(pm25).has_state() ? id(pm25).state : NAN;
+      float pm10v = id(pm100).has_state() ? id(pm100).state : NAN;
+
+      float tf   = id(temp).has_state() ? id(temp).state : NAN;
+      float rh   = id(humid).has_state() ? id(humid).state : NAN;
+      float pr   = id(press).has_state() ? id(press).state : NAN;
+
+      float gas  = id(gas_res).has_state() ? id(gas_res).state : NAN;
+      float gask = isnan(gas) ? NAN : (gas / 1000.0f);
+
+      float voc  = id(voc_index).has_state() ? id(voc_index).state : NAN;
+
+      float rpm  = id(fan_rpm).has_state() ? id(fan_rpm).state : NAN;
+
+      float rssi = id(wifi_rssi).has_state() ? id(wifi_rssi).state : NAN;
+
+      if (id(popup_until_ms) != 0 && (int32_t)(id(popup_until_ms) - millis()) > 0) {
+        it.fill(id(col_black));
+        it.printf(120, 140, id(font_popup), id(col_white), TextAlign::CENTER, "%s", id(popup_text).c_str());
+
+        const char* mode_text = "MANUAL";
+        Color mode_color = id(col_white);
+        if (id(control_mode) == 1) { mode_text = "AUTO"; mode_color = id(col_green); }
+        else if (id(control_mode) == 2) { mode_text = "HA"; mode_color = id(col_cyan); }
+
+        it.printf(120, 190, id(font_big), mode_color, TextAlign::CENTER, "%s", mode_text);
+        return;
+      }
+
+      it.fill(id(col_black));
+
+      Color aqc = sev_color_pm(pm25v);
+      Color vocc = sev_color_voc(voc);
+      if (vocc == id(col_red)) aqc = id(col_red);
+      else if (vocc == id(col_orange) && aqc != id(col_red)) aqc = id(col_orange);
+      else if (vocc == id(col_yellow) && (aqc == id(col_green) || aqc == id(col_gray))) aqc = id(col_yellow);
+
+      it.print(6, 6, id(font_label), id(col_white), "AQ:");
+      it.printf(34, 6, id(font_label), aqc, "%s",
+                id(air_quality).has_state() ? id(air_quality).state.c_str() : "--");
+
+      draw_wifi_bars(rssi, 234, 6);
+
+      const char* mode_text = "MANUAL";
+      Color mode_color = id(col_white);
+      if (id(control_mode) == 1) { mode_text = "AUTO"; mode_color = id(col_green); }
+      else if (id(control_mode) == 2) { mode_text = "HA"; mode_color = id(col_cyan); }
+      it.printf(234, 24, id(font_small), mode_color, TextAlign::TOP_RIGHT, "%s", mode_text);
+
+      it.line(0, 40, 239, 40, id(col_gray));
+
+      it.printf(6, 44, id(font_small), id(col_white), "%s",
+                id(last_action).has_state() ? id(last_action).state.c_str() : "");
+      it.line(0, 62, 239, 62, id(col_gray));
+
+      int lx = 8;
+      int rx = 126;
+      int y  = 70;
+      int row = 24;
+
+      it.print(lx, y, id(font_label), id(col_white), "PM (ug/m3)");
+      it.print(rx, y, id(font_label), id(col_white), "ENV / GAS");
+      it.line(lx, y + 16, 114, y + 16, id(col_gray));
+      it.line(rx, y + 16, 232, y + 16, id(col_gray));
+      y += 22;
+
+      it.printf(lx, y,         id(font_data), sev_color_pm(pm1),  "PM1   %3d", (int)(isnan(pm1) ? 0 : pm1));
+      it.printf(lx, y + row,   id(font_data), sev_color_pm(pm25v),"PM2.5 %3d", (int)(isnan(pm25v) ? 0 : pm25v));
+      it.printf(lx, y + 2*row, id(font_data), sev_color_pm(pm10v),"PM10  %3d", (int)(isnan(pm10v) ? 0 : pm10v));
+
+      it.printf(rx, y,         id(font_data), sev_color_temp(tf), "T  %4.1fF", isnan(tf) ? 0.0f : tf);
+      it.printf(rx, y + row,   id(font_data), sev_color_hum(rh),  "H  %4.0f%%", isnan(rh) ? 0.0f : rh);
+      it.printf(rx, y + 2*row, id(font_data), id(col_cyan),       "P  %4.0f",  isnan(pr) ? 0.0f : pr);
+
+      int y2 = y + 3*row + 10;
+      it.line(0, y2, 239, y2, id(col_gray));
+      y2 += 10;
+
+      it.print(lx, y2, id(font_label), id(col_white), "VOC / GAS");
+      it.print(rx, y2, id(font_label), id(col_white), "FAN");
+      it.line(lx, y2 + 16, 114, y2 + 16, id(col_gray));
+      it.line(rx, y2 + 16, 232, y2 + 16, id(col_gray));
+      y2 += 22;
+
+      it.printf(lx, y2,        id(font_data), sev_color_voc(voc), "VOC  %3.0f", isnan(voc) ? 0.0f : voc);
+      it.printf(lx, y2 + row,  id(font_data), sev_color_gas(gas), "GAS  %3.0fk", isnan(gask) ? 0.0f : gask);
+
+      if (id(purifier_fan).state) {
+        int speed_pct = id(fan_speed_level) * 25;
+        Color rpmc = id(col_gray);
+        if (!isnan(rpm)) rpmc = (rpm < 50) ? id(col_red) : id(col_green);
+
+        it.printf(rx, y2,        id(font_data), id(col_green), "SPD  %3d%%", speed_pct);
+        it.printf(rx, y2 + row,  id(font_data), rpmc,          "RPM  %3d",  (int)(isnan(rpm) ? 0 : rpm));
+      } else {
+        it.print(rx, y2 + 10, id(font_data), id(col_red), "OFF");
+      }
+
+      it.line(0, 312, 239, 312, id(col_gray));
