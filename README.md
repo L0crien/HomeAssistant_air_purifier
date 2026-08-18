@@ -147,7 +147,3 @@ Controlling the fan entity directly from Home Assistant automatically switches t
 - **RPM reads 0 with fan commanded on:** check the tach wire on GPIO33 and that the fan is a 3/4-pin type with a tach output; 2-pin fans have no RPM signal.
 - **BME680 not detected:** confirm the I2C address (`0x76` here — some breakouts use `0x77`) and check the `i2c: scan: true` boot log output.
 - **Device unreachable after a bad config push:** it will fall back to the `esphome-web-4c67cc-fallback` AP; connect to that and reflash.
-
-## License
-
-Add a license of your choice (e.g. MIT) here.
